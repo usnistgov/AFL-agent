@@ -7,7 +7,7 @@ with the ground truth, predicts it with the model an upstream extrapolator wrote
 dataset and reports the F1 score, accuracy and per-phase recall as dataset variables.
 
 The ground truth is either a *callable* ``X -> labels`` or a
-:class:`~AFL.double_agent.VirtualInstruments.VirtualSASInstrument` (its traced hulls
+:class:`~AFL.double_agent.virtual_instruments.VirtualSASInstrument` (its traced hulls
 label the points, see :func:`virtual_instrument_labels`). The model comes from a model
 ref (see :mod:`~AFL.double_agent.torch_io`), so the extrapolator must be given a
 ``model_uri``.
@@ -62,7 +62,7 @@ def latin_hypercube(bounds: Bounds, n_samples: int, seed: int = 0) -> np.ndarray
 
 
 def virtual_instrument_labels(instrument, X: np.ndarray) -> np.ndarray:
-    """Ground-truth labels of a :class:`~AFL.double_agent.VirtualInstruments.VirtualSASInstrument` at the rows of ``X``.
+    """Ground-truth labels of a :class:`~AFL.double_agent.virtual_instruments.VirtualSASInstrument` at the rows of ``X``.
 
     Vectorised equivalent of calling ``instrument.label_for`` row by row: a point gets the
     first hull (in ``instrument.hulls`` order) that contains it within ``locate_tolerance``,

@@ -9,8 +9,12 @@ Currently, the following datasets are available:
 - `example_dataset.nc`: A synthetic dataset with compositions, measurements, and ground truth labels.
 - `bioformulation_phase_boundaries.nc`: Labelled protein/temperature/glycerol phase diagram (15625 grid
   points, labels 0 = solid-liquid, 1 = single phase, 2 = liquid-liquid) used by
-  `AFL.double_agent.VirtualInstruments.ProteinGlycerolTemperaturePhaseMap` (a `VirtualSASInstrument`
+  `AFL.double_agent.virtual_instruments.ProteinGlycerolTemperaturePhaseMap` (a `VirtualSASInstrument`
   subclass) to trace phase boundaries.
+- `p84_water_xylene_25C_phase_boundaries.json`: Single-phase regions (L1, I1, H1, V1, La, V2, H2, I2, L2)
+  of Pluronic P84 / D2O / p-xylene at 25 C as polygons in (copolymer, oil) mass fractions, digitized from
+  Alexandridis, Olsson & Lindman, Langmuir 1998, 14, 2627, Fig. 11. Default `phase_boundaries` of
+  `AFL.double_agent.virtual_instruments.BlockCopolymerWaterOilPhaseMap`.
 - `SANS/{low,med,high}_q.ABS`: NIST SANS reference configurations (q, I, dI, dq) that set the q-grid and
   uncertainties of the spectra produced by `ProteinGlycerolTemperaturePhaseMap`.
 
