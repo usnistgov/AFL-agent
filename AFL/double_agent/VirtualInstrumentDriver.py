@@ -1,4 +1,4 @@
-"""Serve any virtual instrument of :mod:`AFL.double_agent.VirtualInstruments` as an AFL-automation driver.
+"""Serve any virtual instrument of :mod:`AFL.double_agent.virtual_instruments` as an AFL-automation driver.
 
 An AFL-automation instrument runs as an ``APIServer`` whose queue executes the public
 methods of a ``Driver``. :class:`VirtualInstrumentDriver` is such a driver: it builds one
@@ -18,7 +18,7 @@ where ``phase_map.json`` holds the driver configuration::
         "instrument_overrides": {"noise": 0.05, "random_seed": 11}
     }
 
-``instrument`` is the name of a class in :mod:`AFL.double_agent.VirtualInstruments` or the
+``instrument`` is the name of a class in :mod:`AFL.double_agent.virtual_instruments` or the
 dotted path of a class elsewhere; ``instrument_overrides`` are the configuration overrides
 passed to that class. Without ``--config`` the :class:`GaussianVirtualInstrument` is served.
 
@@ -44,7 +44,8 @@ import json
 import sys
 from pathlib import Path
 
-from AFL.double_agent import VirtualInstruments as _virtual_instruments
+from AFL.double_agent import virtual_instruments as _virtual_instruments
+from AFL.double_agent.virtual_instruments._base import _driver_init
 from AFL.double_agent._automation_compat import Driver
 
 _DEFAULT_PORT = 5052
@@ -54,14 +55,11 @@ _SHARED_ATTRIBUTES = ("app", "data", "dropbox")
 
 
 def available_instruments() -> list[str]:
-    """Names of the virtual instrument classes defined in :mod:`AFL.double_agent.VirtualInstruments`."""
+    """Names of the virtual instrument classes defined in :mod:`AFL.double_agent.virtual_instruments`."""
     names = []
-    for name, obj in vars(_virtual_instruments).items():
-        if (
-            inspect.isclass(obj)
-            and obj.__module__ == _virtual_instruments.__name__
-            and callable(getattr(obj, "measure", None))
-        ):
+    for name in _virtual_instruments.__all__:
+        obj = getattr(_virtual_instruments, name)
+        if inspect.isclass(obj) and callable(getattr(obj, "measure", None)):
             names.append(name)
     return sorted(names)
 
@@ -69,7 +67,7 @@ def available_instruments() -> list[str]:
 def resolve_instrument_class(spec: str | type) -> type:
     """Return the virtual instrument class named by ``spec``.
 
-    ``spec`` is a class, the name of a class in :mod:`AFL.double_agent.VirtualInstruments`
+    ``spec`` is a class, the name of a class in :mod:`AFL.double_agent.virtual_instruments`
     or the dotted path ``package.module.ClassName`` of a class elsewhere.
     """
     if inspect.isclass(spec):
@@ -99,7 +97,7 @@ def resolve_instrument_class(spec: str | type) -> type:
 
 def instrument_spec(cls: type) -> str:
     """The shortest ``instrument`` string that resolves back to ``cls``."""
-    if cls.__module__ == _virtual_instruments.__name__:
+    if cls.__name__ in _virtual_instruments.__all__ and getattr(_virtual_instruments, cls.__name__) is cls:
         return cls.__name__
     return f"{cls.__module__}.{cls.__qualname__}"
 
@@ -168,7 +166,7 @@ class VirtualInstrumentDriver(Driver):
         overrides["instrument"] = instrument_spec(instrument_cls)
 
         self.app = None
-        _virtual_instruments._driver_init(self, instrument_cls.__name__, overrides, afl_home)
+        _driver_init(self, instrument_cls.__name__, overrides, afl_home)
 
         if instrument is None or inspect.isclass(instrument):
             instrument = self._build_instrument(instrument_cls)

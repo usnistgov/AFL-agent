@@ -31,7 +31,7 @@ from AFL.double_agent.Pipeline import Pipeline
 from AFL.double_agent.PyTorchExtrapolator import DirichletGPExtrapolator
 from AFL.double_agent.representations.functions import SRSFHilbertSphere, SRSFHilbertSphereAcquisitionFunction
 from AFL.double_agent.variables import Variable
-from AFL.double_agent.VirtualInstruments import ProteinGlycerolTemperaturePhaseMap
+from AFL.double_agent.virtual_instruments import ProteinGlycerolTemperaturePhaseMap
 
 SEED = 1000  # seed of the benchmark test set
 

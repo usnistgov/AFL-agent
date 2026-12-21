@@ -12,6 +12,7 @@ Pipeline Operations
    benchmarking
    Boundary
    Extrapolator
+   functionspaces
    Generator
    MaskGrid
    PairMetric
@@ -19,6 +20,14 @@ Pipeline Operations
    Preprocessor
    TensorFlowExtrapolator
 
+
+Virtual Instruments
+-------------------
+
+.. toctree::
+   :maxdepth: 1
+
+   virtual_instruments
 
 Utilities
 ---------
