@@ -150,7 +150,7 @@ def test_phasemap_f1_score_match_labels(tmp_path):
 
 
 def test_phasemap_f1_score_bounds_from_parabolic_phase_map(tmp_path):
-    from AFL.double_agent.VirtualInstruments import ParabolicPhaseMap
+    from AFL.double_agent.virtual_instruments import ParabolicPhaseMap
 
     op = PhaseMapF1Score(ground_truth=ParabolicPhaseMap(afl_home=tmp_path), match_labels=True)
     assert op.resolve_bounds() == {"x": (0.0, 1.0), "y": (0.0, 1.0)}
@@ -208,7 +208,7 @@ def sas_instrument(tmp_path_factory):
     pytest.importorskip("sasmodels")
     pytest.importorskip("alphashape")
     pytest.importorskip("trimesh")
-    from AFL.double_agent.VirtualInstruments import ProteinGlycerolTemperaturePhaseMap
+    from AFL.double_agent.virtual_instruments import ProteinGlycerolTemperaturePhaseMap
 
     return ProteinGlycerolTemperaturePhaseMap(afl_home=tmp_path_factory.mktemp("afl"))
 

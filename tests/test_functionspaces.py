@@ -438,7 +438,7 @@ def test_active_learning_loop_with_parabolic_phase_map(ray_session, tmp_path):
     from AFL.double_agent.benchmarking import PhaseMapF1Score, latin_hypercube
     from AFL.double_agent.Generator import CartesianGrid
     from AFL.double_agent.PyTorchExtrapolator import DirichletGPExtrapolator
-    from AFL.double_agent.VirtualInstruments import ParabolicPhaseMap
+    from AFL.double_agent.virtual_instruments import ParabolicPhaseMap
 
     sim = ParabolicPhaseMap(overrides={"n_domain": 50}, afl_home=tmp_path)
     limits = dict(sim.DESIGN_SPACE)

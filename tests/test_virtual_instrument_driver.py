@@ -10,7 +10,7 @@ from AFL.double_agent.VirtualInstrumentDriver import (
     instrument_spec,
     resolve_instrument_class,
 )
-from AFL.double_agent.VirtualInstruments import GaussianVirtualInstrument
+from AFL.double_agent.virtual_instruments import GaussianVirtualInstrument
 from AFL.double_agent._automation_compat import Driver, FallbackDriver
 
 
@@ -18,12 +18,18 @@ def test_available_instruments_lists_virtual_instrument_classes():
     names = available_instruments()
     assert "GaussianVirtualInstrument" in names
     assert "ProteinGlycerolTemperaturePhaseMap" in names
+    assert "CyclicVoltammetryVirtualInstrument" in names
+    assert "BlockCopolymerWaterOilPhaseMap" in names
+    # abstract bases are importable but not servable by name
+    assert "BaseVirtualInstrument" not in names
 
 
 def test_resolve_instrument_class_by_name_and_dotted_path():
     assert resolve_instrument_class("GaussianVirtualInstrument") is GaussianVirtualInstrument
-    assert resolve_instrument_class("AFL.double_agent.VirtualInstruments.GaussianVirtualInstrument") is GaussianVirtualInstrument
+    assert resolve_instrument_class("AFL.double_agent.virtual_instruments.GaussianVirtualInstrument") is GaussianVirtualInstrument
     assert resolve_instrument_class(GaussianVirtualInstrument) is GaussianVirtualInstrument
+    assert resolve_instrument_class("AFL.double_agent.virtual_instruments.gaussian.GaussianVirtualInstrument") is GaussianVirtualInstrument
+    assert resolve_instrument_class("AFL.double_agent.VirtualInstruments.GaussianVirtualInstrument") is GaussianVirtualInstrument
     assert instrument_spec(GaussianVirtualInstrument) == "GaussianVirtualInstrument"
 
 
@@ -99,7 +105,7 @@ def test_instrument_tasks_lists_instrument_methods_only(tmp_path):
 def test_instrument_info_describes_the_instrument(tmp_path):
     info = VirtualInstrumentDriver(afl_home=tmp_path).instrument_info()
     assert info["instrument"] == "GaussianVirtualInstrument"
-    assert info["module"] == "AFL.double_agent.VirtualInstruments"
+    assert info["module"] == "AFL.double_agent.virtual_instruments.gaussian"
     assert "measure" in info["tasks"]
     assert info["config"]["n_wavelengths"] == 201
 
@@ -134,7 +140,7 @@ def test_launch_instrument_class_reads_the_config_file(tmp_path):
     assert _launch_instrument_class([]) is GaussianVirtualInstrument
 
     config = tmp_path / "instrument.json"
-    config.write_text(json.dumps({"instrument": "AFL.double_agent.VirtualInstruments.GaussianVirtualInstrument"}))
+    config.write_text(json.dumps({"instrument": "AFL.double_agent.virtual_instruments.GaussianVirtualInstrument"}))
     assert _launch_instrument_class(["--config", str(config)]) is GaussianVirtualInstrument
     assert _launch_instrument_class(["--no-waitress", "--config", str(config), "-i"]) is GaussianVirtualInstrument
 

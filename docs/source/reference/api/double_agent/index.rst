@@ -21,6 +21,14 @@ Pipeline Operations
    TensorFlowExtrapolator
 
 
+Virtual Instruments
+-------------------
+
+.. toctree::
+   :maxdepth: 1
+
+   virtual_instruments
+
 Utilities
 ---------
 

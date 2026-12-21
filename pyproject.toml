@@ -79,15 +79,16 @@ tensorflow = [
     "gpflow; python_version < '3.13'",
 ]
 
+# torch<2.16: pyro-ppl 1.9.2 calls torch.jit.script at import, which torch 2.16 removed
 pytorch = [
-    "torch",
+    "torch<2.16",
     "torchvision",
     "gpytorch",
     "pyro-ppl"
 ]
 
 botorch = [
-    "torch",
+    "torch<2.16",
     "torchvision",
     "gpytorch",
     "botorch",
@@ -108,7 +109,7 @@ autophasemap = [
 # (torch, gpytorch, pyro-ppl), BoTorch acquisition, SRSF Hilbert sphere (geoopt) and
 # the virtual SAS instrument (alphashape, trimesh)
 manifold = [
-    "torch",
+    "torch<2.16",
     "gpytorch",
     "pyro-ppl",
     "botorch",
@@ -149,7 +150,7 @@ dev = [
     "hypothesis",
     "coverage",
     "nbsphinx",
-    "torch",
+    "torch<2.16",
     "torchvision",
     "gpytorch",
     "pyro-ppl",
@@ -166,7 +167,7 @@ all = [
     # "pygraphviz", #leave out, breaks documentation build
     "tensorflow>=2.18; python_version < '3.13'",
     "gpflow; python_version < '3.13'",
-    "torch",
+    "torch<2.16",
     "torchvision",
     "flask<2.3",
     "flask-jwt-extended>=4.0", 
@@ -200,6 +201,7 @@ include-package-data = true
 include = [
     "AFL/double_agent/prefab/*.json",
     "AFL/double_agent/data/*.nc",
+    "AFL/double_agent/data/*.json",
     "AFL/double_agent/data/SANS/*.ABS",
     "AFL/double_agent/apps/**/*.html",
     "AFL/double_agent/apps/**/*.css",
