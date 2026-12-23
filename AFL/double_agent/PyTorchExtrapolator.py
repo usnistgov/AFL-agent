@@ -2,20 +2,25 @@ import numpy as np
 import xarray as xr
 from typing_extensions import Self
 from typing import Optional, Dict, Any
+import warnings
 import gpytorch
 import torch
 from gpytorch.models import ExactGP
 from gpytorch.likelihoods import DirichletClassificationLikelihood
 from gpytorch.means import ConstantMean
-from gpytorch.kernels import ScaleKernel, RBFKernel
 from gpytorch.distributions import MultivariateNormal
 from gpytorch.mlls import ExactMarginalLogLikelihood
+import pyro
+from pyro.infer.mcmc import NUTS, MCMC
+from tqdm.auto import tqdm
+
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 torch.set_default_dtype(torch.double)
 
 from AFL.double_agent.Extrapolator import Extrapolator
+from AFL.double_agent.BoTorchMixin import BoTorchMixin, Bounds
 
-class DirichletGPExtrapolator(Extrapolator):
+class DirichletGPExtrapolator(BoTorchMixin, Extrapolator):
     """Gaussian Process classifier for extrapolating class labels using Dirichlet likelihood.
     
     This extrapolator uses Dirichlet-based Gaussian Processes to transform classification
@@ -89,23 +94,6 @@ class DirichletGPExtrapolator(Extrapolator):
         - "{prefix}y_prob": Class probabilities for each grid point
         - "{prefix}entropy": Prediction entropy (only for single-class case)
 
-    Examples
-    --------
-    >>> # Create extrapolator for materials classification
-    >>> extrapolator = DirichletGPExtrapolator(
-    ...     feature_input_variable="composition",
-    ...     predictor_input_variable="phase_labels", 
-    ...     output_prefix="gp_",
-    ...     grid_variable="composition_grid",
-    ...     grid_dim="grid_point",
-    ...     sample_dim="sample",
-    ...     params={"learning_rate": 0.05, "n_iterations": 300, "verbose": True}
-    ... )
-    >>> 
-    >>> # Apply to dataset
-    >>> result = extrapolator.calculate(dataset)
-    >>> probabilities = result.output["gp_y_prob"]
-    >>> predictions = result.output["gp_mean"]
     """
 
     def __init__(
@@ -116,7 +104,11 @@ class DirichletGPExtrapolator(Extrapolator):
         grid_variable: str,
         grid_dim: str,
         sample_dim: str,
+        component_dim:str,
         params: Optional[Dict[str, Any]] = None,
+        model_uri: Optional[str] = None,
+        standardize: bool = True,
+        bounds: Optional[Dict[str, Any]] = None,
         name: str = "DirichletGPExtrapolator",
     ) -> None:
         """
@@ -141,6 +133,21 @@ class DirichletGPExtrapolator(Extrapolator):
             Dimension name for training samples.
         params : Dict[str, Any], optional
             Training configuration parameters.
+        model_uri : str, optional
+            Where to save the trained model (see :mod:`AFL.double_agent.torch_io`).
+            If given, the ref of the saved model is written to the output variable
+            ``"{output_prefix}_model"`` so downstream ops can load it with
+            :func:`~AFL.double_agent.torch_io.load_model`.
+        standardize : bool, default=True
+            Min-max scale the features to ``[0, 1]`` inside the model. The scaling is
+            part of the model, so training data, the grid, ``predict`` and the saved
+            model all work in the original feature units; no ``Standardize`` /
+            ``Destandardize`` ops are needed around this extrapolator.
+        bounds : dict | list[tuple[float, float]] | None, default=None
+            Feature ranges used for the scaling, in the per-component format of
+            `CartesianGrid` (``{component: {"min": lo, "max": hi}}``), a mapping of
+            component to ``(lo, hi)``, or an ordered sequence of ``(lo, hi)`` pairs.
+            Defaults to the min/max of ``grid_variable``.
         name : str, default="DirichletGPExtrapolator"
             Name identifier for the extrapolator.
 
@@ -160,6 +167,22 @@ class DirichletGPExtrapolator(Extrapolator):
         )
         self.output_prefix = output_prefix
         self.params = params
+        self.component_dim = component_dim
+        self.standardize = standardize
+        self._init_botorch(bounds=bounds, model_uri=model_uri)
+
+    def _feature_bounds(self, dataset: xr.Dataset) -> Optional[torch.Tensor]:
+        """``(2, n_features)`` min/max used to scale the features, or ``None`` when not standardizing."""
+        if not self.standardize:
+            return None
+        grid = dataset[self.grid_variable]
+        if self.bounds is not None:
+            return self.bounds_tensor(dataset, write_output=False).to(torch.get_default_dtype())
+        grid = grid.transpose(self.grid_dim, self.component_dim)
+        return torch.tensor(
+            np.stack([grid.min(self.grid_dim).values, grid.max(self.grid_dim).values]),
+            dtype=torch.get_default_dtype(),
+        )
 
     def calculate(self, dataset: xr.Dataset) -> Self:
         """Apply Dirichlet GP classification to the supplied dataset.
@@ -203,75 +226,121 @@ class DirichletGPExtrapolator(Extrapolator):
         For multi-class cases, the method uses Monte Carlo sampling (256 samples)
         from the posterior predictive distribution to estimate class probabilities,
         providing robust uncertainty quantification.
-
-        Examples
-        --------
-        >>> # Prepare dataset with composition features and phase labels
-        >>> dataset = xr.Dataset({
-        ...     'composition': (['sample', 'element'], composition_array),
-        ...     'phase_labels': (['sample'], label_array),
-        ...     'composition_grid': (['grid_point', 'element'], grid_array)
-        ... })
-        >>> 
-        >>> # Apply extrapolation
-        >>> extrapolator = DirichletGPExtrapolator(...)
-        >>> result = extrapolator.calculate(dataset)
-        >>> 
-        >>> # Access results
-        >>> class_probs = result.output['prefix_y_prob']  # Shape: (grid_point, n_classes)
-        >>> predictions = result.output['prefix_mean']    # Shape: (grid_point,)
         """
         X = dataset[self.feature_input_variable].transpose(self.sample_dim, ...)
         y = dataset[self.predictor_input_variable].transpose(self.sample_dim, ...)
         self.grid = dataset[self.grid_variable]
 
         if len(np.unique(y)) == 1:
-            # Handle degenerate case where all samples have the same label
+            # Handle degenerate case where all samples have the same label.
+            n_grid = self.grid.sizes[self.grid_dim]
             self.output[self._prefix_output("mean")] = xr.DataArray(
-                np.ones(dataset.grid.shape), dims=[self.grid_dim]
+                np.ones(n_grid), dims=[self.grid_dim]
             )
             self.output[self._prefix_output("entropy")] = xr.DataArray(
-                np.ones(dataset.grid.shape), dims=[self.grid_dim]
+                np.ones(n_grid), dims=[self.grid_dim]
             )
             self.output[self._prefix_output("y_prob")] = xr.DataArray(
-                np.ones(dataset.grid.shape), dims=[self.grid_dim]
+                np.ones(n_grid), dims=[self.grid_dim]
             )
 
         else:
-            # Set up GP model for multi-class classification
+            params = self.params or {}
             train_x = torch.from_numpy(X.to_numpy()).to(device)
             train_y = torch.from_numpy(y.to_numpy()).long().squeeze().to(device)
-            likelihood = DirichletClassificationLikelihood(train_y, learn_additional_noise=True)
-            model = GPModel(train_x, likelihood.transformed_targets, likelihood, num_classes=likelihood.num_classes)
-            model, likelihood = self.fit(train_x, model, likelihood, **self.params) # type: ignore
-            
-            # Generate predictions
+            bounds = self._feature_bounds(dataset)
+            # the GP itself is trained on the scaled features; DirichletGP applies the
+            # same scaling to every input so callers stay in original units
+            scaled_x = DirichletGP.scale(train_x, bounds)
+            if params.get("method", "mcmc") == "mcmc":
+                samples = self.mcmc(scaled_x, train_y, **params)  # type: ignore
+                model = DirichletGP(train_x, train_y, samples=samples, bounds=bounds, kernel=params.get("kernel", "matern"))
+            else:
+                gp, _ = self.mll(scaled_x, train_y, **params)  # type: ignore
+                model = DirichletGP(train_x, train_y, bounds=bounds, kernel=params.get("kernel", "matern"))
+                model.gp.load_state_dict(gp.state_dict())
             model.eval()
-            likelihood.eval()
+            self.model = model
+            pred_means, probabilities, entropy, gradient = model.predict(
+                self.grid.transpose(self.grid_dim, self.component_dim).values,
+                return_gradient=True,
+                verbose=params.get("verbose", False),
+            )
 
-            with gpytorch.settings.fast_pred_var(), torch.no_grad():
-                test_x = torch.from_numpy(self.grid.values).to(device)
-                test_dist = model(test_x)
-                pred_means = test_dist.loc
+            args = {"train_x": X.to_numpy(), "train_y": y.to_numpy(), "kernel": model.kernel}
+            if bounds is not None:
+                args["bounds"] = bounds.cpu().numpy()
+            self.save_model(model, args=args)
 
-                # Monte Carlo sampling for probability estimation
-                pred_samples = test_dist.sample(torch.Size((256,))).exp()
-                probabilities = (pred_samples / pred_samples.sum(-2, keepdim=True)).mean(0)
-                entropy = torch.special.entr(probabilities).sum(0)
-
-                self.output[self._prefix_output("mean")] = xr.DataArray(
-                    pred_means.numpy().argmax(axis=0), dims=self.grid_dim
-                )
-                self.output[self._prefix_output("entropy")] = xr.DataArray(
-                    entropy.numpy(), dims=self.grid_dim
-                )
-                self.output[self._prefix_output("y_prob")] = xr.DataArray(
-                    entropy.numpy(), dims=self.grid_dim
-                )
+            self.output[self._prefix_output("mean")] = xr.DataArray(
+                pred_means.detach().numpy(), dims=self.grid_dim
+            )
+            self.output[self._prefix_output("entropy")] = xr.DataArray(
+                entropy.detach().numpy(), dims=self.grid_dim
+            )
+            self.output[self._prefix_output("y_prob")] = xr.DataArray(
+                probabilities.detach().numpy(), dims=(self.grid_dim, self._prefix_output("n_classes"))
+            )
+            self.output[self._prefix_output("entropy_gradient")] = xr.DataArray(
+                gradient.detach().numpy(), dims=(self.grid_dim, self.component_dim)
+            )
 
         return self 
 
-    def fit(self, train_x, model, likelihood, **kwargs):
+    def _predict_mll(self, x, model, **kwargs):
+        """
+        Compute predictions, probabilities, entropy, and entropy gradients for given inputs.
+
+        Parameters
+        ----------
+        x : numpy.ndarray of shape (N, d)
+            Input features where N is the number of samples and d is the feature dimension.
+        model : callable
+            A callable that takes a torch tensor of shape (N, d) and returns a
+            torch distribution object.
+        **kwargs : dict, optional
+            Additional keyword arguments (not used directly in this function).
+
+        Returns
+        -------
+        pred_labels : torch.Tensor of shape (N,)
+            Predicted class labels obtained via argmax over the mean probabilities.
+        probabilities : torch.Tensor of shape (N, num_classes)
+            Estimated class probabilities averaged over Monte Carlo samples.
+        entropy : torch.Tensor of shape (N,)
+            Entropy of the class probability distribution for each input sample.
+        gradient : torch.Tensor of shape (N, d)
+            Gradient of the entropy with respect to the input features.
+        """
+
+        xt = torch.from_numpy(x).float().clone().detach().requires_grad_(True)
+
+        dist = model(xt)
+
+        pred_samples = dist.rsample(torch.Size((256,))).exp()
+        probabilities = pred_samples / pred_samples.sum(dim=-1, keepdim=True)  # (256, num_classes, N)
+        probabilities = probabilities.mean(dim=0) # shape (num_classes, N)
+        pred_labels = probabilities.argmax(dim=0) # shape (N,)
+        entropy = torch.special.entr(probabilities).sum(dim=0) # shape (N,)
+
+        if entropy.requires_grad:
+            gradient = torch.autograd.grad(
+                outputs=entropy,
+                inputs=xt,
+                grad_outputs=torch.ones_like(entropy),
+                create_graph=False,
+                retain_graph=False,
+                only_inputs=True,
+                allow_unused=True,
+            )[0]
+            if gradient is None:
+                gradient = torch.zeros_like(xt)
+        else:
+            gradient = torch.zeros_like(xt)
+
+        return pred_labels, probabilities.T, entropy, gradient
+
+    def mll(self, train_x, train_y, **kwargs):
         """Train the Gaussian Process model using exact marginal log-likelihood.
         
         Optimizes the GP hyperparameters by maximizing the marginal log-likelihood
@@ -316,19 +385,17 @@ class DirichletGPExtrapolator(Extrapolator):
         - Training loss (negative log marginal likelihood)
         - Mean kernel lengthscale across dimensions
         - Mean noise level in the likelihood
-
-        Examples
-        --------
-        >>> # Manual training call (typically handled internally)
-        >>> model, likelihood = extrapolator.fit(
-        ...     train_x=training_features,
-        ...     model=gp_model, 
-        ...     likelihood=dirichlet_likelihood,
-        ...     learning_rate=0.05,
-        ...     n_iterations=500,
-        ...     verbose=True
-        ... )
         """
+        likelihood = DirichletClassificationLikelihood(
+            train_y, learn_additional_noise=True
+        )
+        model = GPModel(
+            train_x, 
+            likelihood.transformed_targets, 
+            likelihood, 
+            num_classes=likelihood.num_classes,
+            kernel=kwargs.get("kernel", "matern"),
+        )
         model.train()
         likelihood.train()
         optimizer = torch.optim.Adam(model.parameters(), lr=kwargs.get("learning_rate", 0.1)) 
@@ -349,8 +416,205 @@ class DirichletGPExtrapolator(Extrapolator):
                         model.covar_module.base_kernel.lengthscale.mean().item(),
                         model.likelihood.second_noise_covar.noise.mean().item()
                     ))
-
+        self.is_mcmc = False
         return model, likelihood
+
+    def mcmc(self, train_x, train_y, **kwargs):
+        """
+        Run Markov Chain Monte Carlo (MCMC) inference for a Gaussian Process (GP) 
+        classification model with a Dirichlet likelihood.
+
+        Parameters
+        ----------
+        train_x : torch.Tensor of shape (N, d)
+            Training inputs, where N is the number of samples and d is the input dimension.
+        train_y : torch.Tensor of shape (N,)
+            Training targets, containing class labels for each sample.
+        **kwargs : dict, optional
+            Additional keyword arguments:
+            
+            - num_samples : int, default=100
+                Number of MCMC samples to draw after warmup.
+            - num_warmup : int, default=100
+                Number of warmup (burn-in) steps before collecting samples.
+            - verbose : bool, default=False
+                If True, display progress bar during MCMC sampling.
+
+        Returns
+        -------
+        samples : dict[str, torch.Tensor]
+            Dictionary of posterior samples. Keys correspond to parameter names 
+            (e.g., "mean_module.constant", "covar_module.base_kernel.lengthscale", 
+            "covar_module.outputscale", "likelihood.second_noise"), and values 
+            are tensors of shape `(num_samples, ...)` depending on parameter dimensions.
+
+        Notes
+        -----
+        - The function sets up a GP model with the following priors:
+        
+        * Constant mean: Uniform(-1, 1)  
+        * Lengthscale: Uniform(0.01, 1.0)  
+        * Outputscale: Uniform(1, 2)  
+        * Likelihood noise: Uniform(1e-3, 1e-1)
+
+        - The inference is performed using Pyro's NUTS sampler.
+        """
+
+        num_samples = kwargs.get("num_samples", 100)
+        warmup_steps = kwargs.get("num_warmup", 100)
+        verbose = kwargs.get("verbose", False)
+
+        likelihood = DirichletClassificationLikelihood(
+            train_y,
+            learn_additional_noise=True
+        )
+        num_classes = likelihood.num_classes
+        model = GPModel(
+            train_x,
+            likelihood.transformed_targets,
+            likelihood,
+            num_classes=num_classes,
+            kernel=kwargs.get("kernel", "matern"),
+        )
+
+        model.mean_module.register_prior(
+            "mean_prior", gpytorch.priors.UniformPrior(-1, 1), "constant"
+            )
+        model.covar_module.base_kernel.register_prior(
+            "lengthscale_prior", gpytorch.priors.UniformPrior(0.01, 1.0), "lengthscale"
+            )
+        model.covar_module.register_prior(
+            "outputscale_prior", gpytorch.priors.UniformPrior(1, 2), "outputscale"
+            )
+        likelihood.register_prior(
+            "noise_prior", gpytorch.priors.UniformPrior(1e-3, 1e-1), "second_noise"
+            )
+
+        def pyro_model(x, y):
+            with gpytorch.settings.fast_computations(False, False, False):
+                sampled_model = model.pyro_sample_from_prior()
+                output = sampled_model.likelihood(sampled_model(x))
+                pyro.sample("obs", output, obs=y)
+            return y
+
+        # --- Run MCMC ---
+        nuts = NUTS(pyro_model)
+        mcmc = MCMC(
+            nuts,
+            num_samples=num_samples,
+            warmup_steps=warmup_steps,
+            disable_progbar=not verbose
+        )
+        mcmc.run(train_x, likelihood.transformed_targets)
+
+        return mcmc.get_samples()
+    
+    def _predict_mcmc(self, 
+                      samples,
+                      train_x,
+                      train_y,
+                      test_x,
+                      **kwargs
+                    ):
+        """
+        Make predictions using posterior samples from MCMC.
+
+        This function reconstructs the model for each posterior sample, applies the 
+        sampled parameters, and computes predictions on the test inputs. It avoids 
+        batch-dimension mismatches that may occur with `pyro_load_from_samples`.
+
+        Parameters
+        ----------
+        samples : dict[str, torch.Tensor]
+            Dictionary of posterior samples, typically obtained from `mcmc.get_samples()`.
+            Keys correspond to parameter names (e.g., "mean_module.constant", 
+            "covar_module.base_kernel.lengthscale", "covar_module.outputscale", 
+            "likelihood.second_noise"), and values are tensors of shape `(num_samples, ...)`.
+        train_x : torch.Tensor of shape (N, d)
+            Training inputs used to define the GP model.
+        train_y : torch.Tensor of shape (N,)
+            Training targets containing class labels.
+        test_x : numpy.ndarray of shape (M, d)
+            Test inputs for which predictions will be made.
+        **kwargs : dict, optional
+            Additional keyword arguments:
+            
+            - verbose : bool, default=False
+                If True, display progress bar during prediction sampling.
+
+        Returns
+        -------
+        labels : torch.Tensor of shape (M,)
+            Predicted class labels for the test inputs, obtained by argmax over the 
+            averaged class probabilities.
+        probabilities : torch.Tensor of shape (M, num_classes)
+            Averaged class probabilities across posterior samples.
+        entropy : torch.Tensor of shape (M,)
+            Entropy of the predictive class probability distribution for each test input.
+        gradient : torch.Tensor of shape (M, d)
+            Gradient of the entropy with respect to the test input features.
+
+        """
+
+        all_predictions = []
+        
+        sample_keys = list(samples.keys())
+        num_samples = samples[sample_keys[0]].shape[0]
+        xt = torch.from_numpy(test_x).float().clone().detach().requires_grad_(True)    
+        with tqdm(range(num_samples), disable=not kwargs.get("verbose", False)) as pbar:
+            for i in pbar:
+                pbar.set_description(f"Sampling {i+1}/{num_samples}")
+                sample = {key: val[i] for key, val in samples.items()}
+                
+                likelihood = DirichletClassificationLikelihood(
+                    train_y, learn_additional_noise=True
+                )
+                model = GPModel(
+                    train_x, 
+                    likelihood.transformed_targets, 
+                    likelihood, 
+                    num_classes=likelihood.num_classes,
+                    kernel=kwargs.get("kernel", "matern"),
+                )
+                
+                model.eval()
+                likelihood.eval()
+
+                if 'mean_module.constant' in sample:
+                    model.mean_module.constant.data = sample['mean_module.constant']
+                
+                if 'covar_module.base_kernel.lengthscale' in sample:
+                    model.covar_module.base_kernel.lengthscale = sample['covar_module.base_kernel.lengthscale']
+                    
+                if 'covar_module.outputscale' in sample:
+                    model.covar_module.outputscale = sample['covar_module.outputscale']
+                    
+                if 'likelihood.second_noise' in sample:
+                    likelihood.second_noise = sample['likelihood.second_noise']
+                
+                # Make prediction with this sample
+                rho = model(xt)
+                all_predictions.append(rho.mean)  # Shape: [num_classes, num_test_points]
+        
+        # Stack all predictions: [num_samples, num_classes, num_test_points]
+        preds = torch.stack(all_predictions, dim=0)
+        logits_transposed = preds.permute(0, 2, 1)
+        
+        # Compute required outputs
+        probabilities = torch.softmax(logits_transposed, dim=-1).mean(0)  # [N, num_classes]
+        labels = probabilities.argmax(dim=1) # (N, )
+        entropy = torch.special.entr(probabilities).sum(dim=1) # (N, )
+
+        gradient = torch.autograd.grad(
+            outputs=entropy,
+            inputs=xt,
+            grad_outputs=torch.ones_like(entropy),
+            create_graph=False,
+            retain_graph=False,
+            only_inputs=True
+        )[0]  # (N, sample_dim)
+
+        return labels, probabilities, entropy, gradient
 
 class GPModel(ExactGP):
     """
@@ -378,32 +642,23 @@ class GPModel(ExactGP):
         likelihood (Likelihood): GPyTorch likelihood function (e.g., GaussianLikelihood
             for regression, BernoulliLikelihood for classification).
         num_classes (int): Number of output classes or dimensions.
-    
-    Example:
-        >>> import torch
-        >>> from gpytorch.likelihoods import GaussianLikelihood
-        >>> 
-        >>> # Generate sample data
-        >>> train_x = torch.randn(100, 2)
-        >>> train_y = torch.randn(100, 3)  # 3 classes
-        >>> likelihood = GaussianLikelihood()
-        >>> 
-        >>> # Create model
-        >>> model = GPModel(train_x, train_y, likelihood, num_classes=3)
-        >>> 
-        >>> # Forward pass
-        >>> with torch.no_grad():
-        ...     pred_dist = model(train_x)
-        ...     mean = pred_dist.mean
-        ...     variance = pred_dist.variance
     """
     
-    def __init__(self, train_x, train_y, likelihood, num_classes):
+    KERNELS = {
+        "matern": lambda **kw: gpytorch.kernels.MaternKernel(nu=2.5, **kw),
+        "matern12": lambda **kw: gpytorch.kernels.MaternKernel(nu=0.5, **kw),
+        "matern32": lambda **kw: gpytorch.kernels.MaternKernel(nu=1.5, **kw),
+        "matern52": lambda **kw: gpytorch.kernels.MaternKernel(nu=2.5, **kw),
+        "rbf": lambda **kw: gpytorch.kernels.RBFKernel(**kw),
+    }
+
+    def __init__(self, train_x, train_y, likelihood, num_classes, kernel: str = "matern"):
         """
         Initialize the Gaussian Process model.
         
-        Sets up the GP with a constant mean function and scaled RBF kernel,
-        both configured for batch processing across multiple classes.
+        Sets up the GP with a constant mean function and a scaled stationary kernel
+        (``kernel``: one of ``GPModel.KERNELS``, default Matern-5/2), both configured
+        for batch processing across multiple classes.
         
         Args:
             train_x (torch.Tensor): Training input data of shape (n_samples, n_features).
@@ -412,6 +667,7 @@ class GPModel(ExactGP):
             likelihood (Likelihood): GPyTorch likelihood function that defines the
                 observation model (e.g., noise characteristics).
             num_classes (int): Number of output classes or dimensions. Must be positive.
+            kernel (str): Base kernel name, one of ``GPModel.KERNELS``.
         
         Raises:
             ValueError: If num_classes is not a positive integer.
@@ -419,9 +675,20 @@ class GPModel(ExactGP):
                 GPyTorch likelihood.
         """
         super().__init__(train_x, train_y, likelihood)
-        self.mean_module = ConstantMean(batch_shape=torch.Size((num_classes,)))
-        self.covar_module = ScaleKernel(
-            RBFKernel(batch_shape=torch.Size((num_classes,))),
+        self.mean_module = ConstantMean(
+            batch_shape=torch.Size((num_classes,)),
+        )
+        ard = train_x.shape[-1]
+        if kernel not in self.KERNELS:
+            raise ValueError(f"Unknown kernel {kernel!r}; choose from {sorted(self.KERNELS)}")
+        self.kernel = kernel
+        base_kernel = self.KERNELS[kernel](
+            ard_num_dims=ard,
+            batch_shape=torch.Size((num_classes,))
+        )
+     
+        self.covar_module = gpytorch.kernels.ScaleKernel(
+            base_kernel,
             batch_shape=torch.Size((num_classes,)),
         )
 
@@ -449,16 +716,292 @@ class GPModel(ExactGP):
             This method should typically be called within a torch.no_grad() context
             for prediction, or within the training loop for computing the marginal
             log-likelihood.
-        
-        Example:
-            >>> test_x = torch.randn(50, 2)
-            >>> with torch.no_grad():
-            ...     pred_dist = model(test_x)
-            ...     mean_pred = pred_dist.mean  # Shape: (num_classes, 50)
-            ...     var_pred = pred_dist.variance  # Shape: (num_classes, 50)
         """
         mean_x = self.mean_module(x)
         covar_x = self.covar_module(x)
         return MultivariateNormal(mean_x, covar_x)
 
+class DirichletGP(torch.nn.Module):
+    """Rebuildable Dirichlet GP classifier: a :class:`GPModel` plus its likelihood.
 
+    The constructor only needs the training data, so an untrained copy can be
+    created from ``{"train_x": ..., "train_y": ...}`` and the trained
+    hyperparameters (or MCMC posterior samples) restored with
+    ``load_state_dict``. This is what :func:`AFL.double_agent.torch_io.save_model`
+    and :func:`~AFL.double_agent.torch_io.load_model` rely on.
+
+    Parameters
+    ----------
+    train_x : array-like of shape (n_samples, n_features)
+    train_y : array-like of shape (n_samples,)
+        Integer class labels.
+    samples : dict[str, torch.Tensor], optional
+        Posterior samples from :meth:`DirichletGPExtrapolator.mcmc`. If given,
+        :meth:`predict` averages over them; otherwise the point estimate held
+        by the GP hyperparameters is used.
+    bounds : array-like of shape (2, n_features), optional
+        ``[min, max]`` per feature. If given, inputs are min-max scaled to ``[0, 1]``
+        before reaching the GP, so ``train_x``, :meth:`predict` and the saved model
+        all work in original feature units.
+    kernel : str, default="matern"
+        Base kernel of the GP, see :attr:`GPModel.KERNELS`.
+    """
+
+    _SAMPLE_PREFIX = "sample__"
+
+    def __init__(
+        self,
+        train_x,
+        train_y,
+        samples: Optional[Dict[str, torch.Tensor]] = None,
+        bounds=None,
+        kernel: str = "matern",
+    ):
+        super().__init__()
+        self.kernel = kernel
+        train_x = torch.as_tensor(np.asarray(train_x) if not torch.is_tensor(train_x) else train_x)
+        train_x = train_x.to(torch.get_default_dtype())
+        train_y = torch.as_tensor(np.asarray(train_y) if not torch.is_tensor(train_y) else train_y)
+        train_y = train_y.long().reshape(-1)
+        if bounds is not None:
+            bounds = torch.as_tensor(np.asarray(bounds) if not torch.is_tensor(bounds) else bounds)
+            bounds = bounds.to(train_x.dtype).reshape(2, -1)
+        self.register_buffer("train_x", train_x)
+        self.register_buffer("train_y", train_y)
+        self.register_buffer("bounds", bounds)
+        likelihood = DirichletClassificationLikelihood(train_y, learn_additional_noise=True)
+        self.gp = GPModel(
+            self.scale(train_x, bounds),
+            likelihood.transformed_targets,
+            likelihood,
+            num_classes=likelihood.num_classes,
+            kernel=kernel,
+        )
+        if samples:
+            self.set_samples(samples)
+
+    @staticmethod
+    def scale(x: torch.Tensor, bounds: Optional[torch.Tensor]) -> torch.Tensor:
+        """Min-max scale ``x`` to ``[0, 1]`` with ``bounds``; identity when ``bounds`` is None."""
+        if bounds is None:
+            return x
+        bounds = bounds.to(x)
+        return (x - bounds[0]) / (bounds[1] - bounds[0])
+
+    @property
+    def likelihood(self):
+        return self.gp.likelihood
+
+    @property
+    def num_classes(self) -> int:
+        return self.likelihood.num_classes
+
+    # -- MCMC samples are stored as buffers so they travel with state_dict -------
+    @classmethod
+    def _buffer_name(cls, key: str) -> str:
+        return cls._SAMPLE_PREFIX + key.replace(".", "__")
+
+    @classmethod
+    def _sample_key(cls, name: str) -> str:
+        return name[len(cls._SAMPLE_PREFIX):].replace("__", ".")
+
+    def set_samples(self, samples: Dict[str, torch.Tensor]) -> None:
+        for key, value in samples.items():
+            self.register_buffer(self._buffer_name(key), value.detach().clone())
+
+    @property
+    def samples(self) -> Dict[str, torch.Tensor]:
+        return {
+            self._sample_key(name): buf
+            for name, buf in self.named_buffers()
+            if name.startswith(self._SAMPLE_PREFIX)
+        }
+
+    @property
+    def is_mcmc(self) -> bool:
+        return any(name.startswith(self._SAMPLE_PREFIX) for name, _ in self.named_buffers())
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        # register sample buffers that only exist in the saved state
+        own = dict(self.named_buffers())
+        for name, value in state_dict.items():
+            if name.startswith(self._SAMPLE_PREFIX) and name not in own:
+                self.register_buffer(name, torch.empty_like(value))
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+    # -- prediction --------------------------------------------------------------
+    def _apply_sample(self, sample: Dict[str, torch.Tensor]) -> None:
+        if "mean_module.constant" in sample:
+            self.gp.mean_module.constant.data = sample["mean_module.constant"]
+        if "covar_module.base_kernel.lengthscale" in sample:
+            self.gp.covar_module.base_kernel.lengthscale = sample["covar_module.base_kernel.lengthscale"]
+        if "covar_module.outputscale" in sample:
+            self.gp.covar_module.outputscale = sample["covar_module.outputscale"]
+        if "likelihood.second_noise" in sample:
+            self.likelihood.second_noise = sample["likelihood.second_noise"]
+
+    def probabilities(self, x: torch.Tensor, n_samples: int = 256, verbose: bool = False) -> torch.Tensor:
+        """Class probabilities of shape (N, num_classes); differentiable w.r.t. ``x``."""
+        self.gp.eval()
+        self.likelihood.eval()
+        x = self.scale(x, self.bounds)
+        if self.is_mcmc:
+            samples = self.samples
+            n = next(iter(samples.values())).shape[0]
+            preds = []
+            for i in tqdm(range(n), disable=not verbose, desc="Posterior samples"):
+                self._apply_sample({k: v[i] for k, v in samples.items()})
+                preds.append(self.gp(x).mean)  # (num_classes, N)
+            logits = torch.stack(preds, dim=0).permute(0, 2, 1)  # (n, N, num_classes)
+            return torch.softmax(logits, dim=-1).mean(0)
+        dist = self.gp(x)
+        pred_samples = dist.rsample(torch.Size((n_samples,))).exp()  # (n_samples, num_classes, N)
+        probabilities = pred_samples / pred_samples.sum(dim=-2, keepdim=True)
+        return probabilities.mean(dim=0).T
+
+    def predict(self, x, n_samples: int = 256, return_gradient: bool = False, verbose: bool = False):
+        """Predict labels, class probabilities, and entropy at ``x``.
+
+        Returns
+        -------
+        labels : torch.Tensor (N,)
+        probabilities : torch.Tensor (N, num_classes)
+        entropy : torch.Tensor (N,)
+        gradient : torch.Tensor (N, n_features) or None
+            d(entropy)/dx, only when ``return_gradient`` is True.
+        """
+        if not torch.is_tensor(x):
+            x = torch.as_tensor(np.asarray(x))
+        x = x.to(self.train_x.dtype)
+        if return_gradient and not x.requires_grad:
+            x = x.detach().clone().requires_grad_(True)
+
+        probabilities = self.probabilities(x, n_samples=n_samples, verbose=verbose)
+        labels = probabilities.argmax(dim=-1)
+        entropy = torch.special.entr(probabilities).sum(dim=-1)
+
+        gradient = None
+        if return_gradient:
+            if entropy.requires_grad:
+                gradient = torch.autograd.grad(
+                    entropy, x, grad_outputs=torch.ones_like(entropy), allow_unused=True
+                )[0]
+            if gradient is None:
+                gradient = torch.zeros_like(x)
+        return labels, probabilities, entropy, gradient
+
+    def forward(self, x):
+        return self.gp(x)
+
+
+class BoTorchRegressor(BoTorchMixin, Extrapolator):
+    """Bayesian optimization regressor using BoTorch for Gaussian Process modeling.
+
+    This extrapolator fits BoTorch's SingleTaskGP to training data and predicts the posterior
+    mean and variance on a grid. It is the only place a SingleTaskGP is fit: downstream
+    acquisition ops (:class:`~AFL.double_agent.AcquisitionFunction.BoTorchAcquisition`,
+    :class:`~AFL.double_agent.AcquisitionFunction.BoTorchPosteriorAcquisition`) reuse the
+    fitted surrogate. Pass ``model_uri`` here and point their ``model_variable`` at the
+    ``"{output_prefix}_model"`` ref and ``best_f_variable`` at ``"{output_prefix}_best_f"``.
+
+    Parameters
+    ----------
+    feature_input_variable : str
+        Name of the input feature variable in the dataset.
+    predictor_input_variable : str
+        Name of the output variable to predict in the dataset.
+    output_prefix : str
+        Prefix for naming output variables.
+    grid_variable : str
+        Name of the prediction grid variable in the dataset.
+    grid_dim : str
+        Dimension name for grid points.
+    sample_dim : str
+        Dimension name for training samples.
+    objective_direction : str, default="minimize"
+        Whether to minimize or maximize the objective ("minimize" or "maximize"). The GP
+        is fit to negated targets when minimizing.
+    standardize : bool, default=True
+        Whether to standardize the GP outputs.
+    bounds : Bounds, optional
+        Optional bounds recorded in the ``bounds`` output for downstream ops, in the
+        per-component format used by `BarycentricGrid` and `CartesianGrid`,
+        ``{component: {"min": lower, "max": upper}}``, or as ordered ``(lower, upper)``
+        pairs. Bounds must be expressed in the same feature space as
+        `feature_input_variable` and `grid_variable`.
+    is_simplex : bool, default=False
+        Recorded in the ``is_simplex`` output for downstream ops.
+    model_uri : str, optional
+        Where to save the fitted model (see :mod:`AFL.double_agent.torch_io`). If given,
+        the ref is written to ``"{output_prefix}_model"``.
+    name : str, default="BoTorchRegressor"
+        Name identifier for the extrapolator.
+
+    Outputs
+    -------
+    mean : xr.DataArray
+        Predicted mean at each grid point, in original objective units.
+    variance : xr.DataArray
+        Predicted variance at each grid point.
+    best_f : xr.DataArray
+        Best observed objective value, in original objective units.
+    bounds, is_simplex, model : xr.DataArray
+        Metadata for downstream ops.
+    """
+
+    def __init__(
+        self,
+        feature_input_variable: str,
+        predictor_input_variable: str,
+        output_prefix: str,
+        grid_variable: str,
+        grid_dim: str,
+        sample_dim: str,
+        objective_direction: str = "minimize",
+        standardize: bool = True,
+        bounds: Optional[Bounds] = None,
+        is_simplex: bool = False,
+        model_uri: Optional[str] = None,
+        name: str = "BoTorchRegressor",
+    ) -> None:
+        super().__init__(
+            name=name,
+            feature_input_variable=feature_input_variable,
+            predictor_input_variable=predictor_input_variable,
+            output_variables=["mean", "variance", "best_f", "bounds"],
+            output_prefix=output_prefix,
+            grid_variable=grid_variable,
+            grid_dim=grid_dim,
+            sample_dim=sample_dim,
+        )
+        self.objective_direction = objective_direction
+        self.standardize = standardize
+        self._init_botorch(bounds=bounds, is_simplex=is_simplex, model_uri=model_uri)
+
+    def calculate(self, dataset: xr.Dataset) -> Self:
+        train_x, train_y = self.training_data(dataset)
+        candidate_x = self.candidates(dataset)
+        model = self.fit_single_task_gp(train_x=train_x, train_y=train_y, standardize=self.standardize)
+        self.model = model
+        self.save_model(
+            model,
+            args={"train_x": train_x, "train_y": train_y, "standardize": self.standardize},
+            builder=self.build_single_task_gp,
+        )
+
+        self.grid = dataset[self.grid_variable]
+        self.output.update(
+            self.posterior_to_xarray(
+                posterior=model.posterior(candidate_x),
+                grid_index=dataset[self.grid_variable][self.grid_dim],
+                output_prefix=self.output_prefix,
+                objective_direction=self.objective_direction,
+            )
+        )
+        if self.bounds is not None and self.component_names(dataset) is not None:
+            self.bounds_tensor(dataset)  # writes the "bounds" output
+
+        best_f = self.get_observed_best_f(train_y, objective_direction=self.objective_direction)
+        self.output[self._prefix_output("best_f")] = xr.DataArray(best_f)
+        self.output[self._prefix_output("is_simplex")] = xr.DataArray(bool(self.is_simplex))
+        return self

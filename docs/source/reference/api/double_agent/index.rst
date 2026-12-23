@@ -9,8 +9,10 @@ Pipeline Operations
 
    AcquisitionFunction
    AutoSAS
+   benchmarking
    Boundary
    Extrapolator
+   functionspaces
    Generator
    MaskGrid
    PairMetric
@@ -18,6 +20,14 @@ Pipeline Operations
    Preprocessor
    TensorFlowExtrapolator
 
+
+Virtual Instruments
+-------------------
+
+.. toctree::
+   :maxdepth: 1
+
+   virtual_instruments
 
 Utilities
 ---------
@@ -27,6 +37,7 @@ Utilities
 
    xarray_extensions
    util
+   BoTorchMixin
    plotting
 
 Core Components
@@ -49,3 +60,4 @@ APIServer Drivers
    AutoSAS_Driver
    AgentDriver
    AgentClient
+   VirtualInstrumentDriver

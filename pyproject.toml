@@ -58,6 +58,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+virtual-sas = [
+    "alphashape",
+    "trimesh",
+]
 jupyter = [
     "jupyter",
     "jupyterlab",
@@ -75,14 +79,43 @@ tensorflow = [
     "gpflow; python_version < '3.13'",
 ]
 
+# torch<2.16: pyro-ppl 1.9.2 calls torch.jit.script at import, which torch 2.16 removed
 pytorch = [
-    "torch",
+    "torch<2.16",
     "torchvision",
-    "gpytorch"
+    "gpytorch",
+    "pyro-ppl"
+]
+
+botorch = [
+    "torch<2.16",
+    "torchvision",
+    "gpytorch",
+    "botorch",
+    "geoopt",  # SRSFHilbertSphere manifold in representations/functions.py
 ]
 
 apdist = [
     "apdist @ git+https://github.com/kiranvad/Amplitude-Phase-Distance"
+]
+
+# elastic k-means phase mapping (representations/functionspaces.py); installs ray and
+# builds the warping C extension, so a C compiler is required
+autophasemap = [
+    "autophasemap @ git+https://github.com/pozzo-research-group/autophasemap"
+]
+
+# everything the manifold active learning examples need: Dirichlet GP classifier
+# (torch, gpytorch, pyro-ppl), BoTorch acquisition, SRSF Hilbert sphere (geoopt) and
+# the virtual SAS instrument (alphashape, trimesh)
+manifold = [
+    "torch<2.16",
+    "gpytorch",
+    "pyro-ppl",
+    "botorch",
+    "geoopt",
+    "alphashape",
+    "trimesh",
 ]
 
 automation = [
@@ -103,12 +136,12 @@ mlmodels = [
 dev = [
     "black",
     "mypy",
-    "sphinx",
+    "sphinx<8",
     "sphinx-rtd-theme",
     "sphinxcontrib-apidoc",
     "sphinxcontrib-napoleon",
     "sphinx-copybutton",
-    "pydata-sphinx-theme",
+    "pydata-sphinx-theme<0.16",
     "sphinx-autosummary-accessors",
     "pytest",
     "pytest-cov",
@@ -117,6 +150,12 @@ dev = [
     "hypothesis",
     "coverage",
     "nbsphinx",
+    "torch<2.16",
+    "torchvision",
+    "gpytorch",
+    "pyro-ppl",
+    "botorch",
+    "geoopt",
 ]
 
 all = [
@@ -128,7 +167,7 @@ all = [
     # "pygraphviz", #leave out, breaks documentation build
     "tensorflow>=2.18; python_version < '3.13'",
     "gpflow; python_version < '3.13'",
-    "torch",
+    "torch<2.16",
     "torchvision",
     "flask<2.3",
     "flask-jwt-extended>=4.0", 
@@ -145,7 +184,7 @@ all = [
     "sphinxcontrib-apidoc",
     "sphinxcontrib-napoleon",
     "sphinx-copybutton",
-    "pydata-sphinx-theme",
+    "pydata-sphinx-theme<0.16",
     "sphinx-autosummary-accessors",
     "pytest",
     "pytest-cov",
@@ -161,6 +200,9 @@ packages = ["AFL"]
 include-package-data = true
 include = [
     "AFL/double_agent/prefab/*.json",
+    "AFL/double_agent/data/*.nc",
+    "AFL/double_agent/data/*.json",
+    "AFL/double_agent/data/SANS/*.ABS",
     "AFL/double_agent/apps/**/*.html",
     "AFL/double_agent/apps/**/*.css",
     "AFL/double_agent/apps/**/*.js",

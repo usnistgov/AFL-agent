@@ -2,10 +2,16 @@
 A collection of helper methods/classes
 """
 
+from __future__ import annotations
+
 import inspect
-from typing import Any, Dict
+import logging
+from typing import Dict
 
 from AFL.double_agent.PipelineOp import PipelineOp
+
+
+logger = logging.getLogger(__name__)
 
 
 def listify(obj):
@@ -64,3 +70,39 @@ def extract_parameters(op: PipelineOp, method: str = "__init__") -> Dict:
             parameters[k] = op.__dict__.get(k, v)
 
     return parameters
+
+
+# The BoTorch helpers used to live here. They moved to ``AFL.double_agent.BoTorchMixin``;
+# the shim below keeps old imports working for one release.
+_MOVED_TO_BOTORCH_MIXIN = {
+    "ObjectiveDirection",
+    "ScoreFunctionAcquisition",
+    "build_acquisition",
+    "build_single_task_gp",
+    "dataset_to_botorch_candidates",
+    "dataset_to_botorch_training_data",
+    "evaluate_acquisition_on_grid",
+    "fit_single_task_gp",
+    "get_observed_best_f",
+    "import_botorch",
+    "make_simplex_constraints",
+    "optimization_bounds_to_tensor",
+    "optimization_bounds_to_xarray",
+    "posterior_to_xarray",
+}
+
+
+def __getattr__(name: str):
+    if name in _MOVED_TO_BOTORCH_MIXIN:
+        import importlib
+        import warnings
+
+        module = importlib.import_module("AFL.double_agent.BoTorchMixin")
+        if hasattr(module, name):  # ScoreFunctionAcquisition, ObjectiveDirection
+            target, where = getattr(module, name), f"AFL.double_agent.BoTorchMixin.{name}"
+        else:
+            attr = "build_builtin_acquisition" if name == "build_acquisition" else name
+            target, where = getattr(module.BoTorchMixin, attr), f"AFL.double_agent.BoTorchMixin.BoTorchMixin.{attr}"
+        warnings.warn(f"AFL.double_agent.util.{name} moved to {where}", DeprecationWarning, stacklevel=2)
+        return target
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
